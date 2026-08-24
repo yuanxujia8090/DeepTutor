@@ -10,6 +10,7 @@ from deeptutor.services.llm.utils import (
     collect_model_names,
     extract_response_content,
     is_local_llm_server,
+    looks_like_action_preamble,
     sanitize_url,
 )
 
@@ -74,6 +75,31 @@ def test_clean_thinking_tags_handles_unclosed_blocks() -> None:
 def test_clean_thinking_tags_handles_backtick_wrapped_tags() -> None:
     """Post-markdown-normalized thinking tags should also be stripped."""
     assert clean_thinking_tags("`<think>`ignore`</think>`Hello") == "Hello"
+
+
+def test_clean_thinking_tags_gemma4_mask_tokens() -> None:
+    """Gemma 4 uses <|mask_start|>...<|mask_end|> for thinking blocks."""
+    assert (
+        clean_thinking_tags("<|mask_start|>reasoning here<|mask_end|>Final answer")
+        == "Final answer"
+    )
+
+
+def test_clean_thinking_tags_gemma4_unclosed() -> None:
+    """Unclosed Gemma 4 mask blocks should not leak."""
+    assert clean_thinking_tags("Hello<|mask_start|>still thinking") == "Hello"
+
+
+def test_looks_like_action_preamble_singular_and_plural() -> None:
+    """Preamble detection covers zh/en, singular and plural object nouns."""
+    assert looks_like_action_preamble("让我先读取最新的两个代码文件。")
+    assert looks_like_action_preamble("我来检查一下代码")
+    assert looks_like_action_preamble("Let me read the file.")
+    assert looks_like_action_preamble("Let me read the files")
+    assert looks_like_action_preamble("I will check the code")
+    # A real answer, even mentioning files, is not a preamble.
+    assert not looks_like_action_preamble("The files you attached contain two bugs.")
+    assert not looks_like_action_preamble("好的，代码里有三个问题。")
 
 
 def test_extract_response_content() -> None:

@@ -96,6 +96,11 @@ loop:
     Your previous round produced only internal reasoning — no tool call and
     no user-facing answer. Continue now: either call the tools to execute
     your plan, or write the final user-facing answer directly.
+  action_preamble_nudge: |-
+    Your previous round only announced an action without executing it.
+    Do not announce another action. Use the attachment or source content
+    already available in context and answer the user's request now; if a
+    tool is actually available, call it immediately.
 
 knowledge_base_seed:
   header: |-
@@ -122,6 +127,7 @@ notices:
   image_fallback: "Model does not support image input; retrying without images."
   empty_final_response: "I could not produce a useful response from the model output. Please try again or narrow the request."
   empty_finish_nudged: "The round produced only internal reasoning; asked the model to continue."
+  degenerate_output: "Model output collapsed into repetition; the round was cut and the model asked to answer again."
 
 empty:
   empty_reply: "(empty reply)"

@@ -61,7 +61,7 @@ def test_capability_owns_no_tools_and_no_system_block() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Single-pass fallback (non-native tool-calling models)
+# Non-native tool calling (local models): verbatim source grounding
 # ---------------------------------------------------------------------------
 
 
@@ -73,54 +73,53 @@ def _fake_stream(briefing_chunks: list[str]):
     return _stream
 
 
+def _forbid_llm_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _boom(*_args: Any, **_kwargs: Any):
+        raise AssertionError("non-native grounding must not call the LLM")
+
+    monkeypatch.setattr(explorer_mod, "llm_stream", _boom)
+
+
 @pytest.fixture
-def _force_single_pass(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pin the explorer onto its single-pass (llm_stream) fallback path."""
+def _force_non_native(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the explorer onto the non-native (local-model) grounding path."""
     monkeypatch.setattr(explorer_mod, "can_use_native_tool_calling", lambda **_kwargs: False)
 
 
 @pytest.mark.asyncio
-async def test_single_pass_returns_investigation_block(
-    monkeypatch: pytest.MonkeyPatch, _force_single_pass: None
+async def test_non_native_injects_verbatim_source_without_llm_call(
+    monkeypatch: pytest.MonkeyPatch, _force_non_native: None
 ) -> None:
-    monkeypatch.setattr(
-        explorer_mod,
-        "llm_stream",
-        _fake_stream(["In this transcript, the user and ", "the other agent updated the nav."]),
-    )
+    """Weak local models get the verbatim attachment text, not a lossy
+    summarization pass — and no extra LLM call is spent."""
+    _forbid_llm_stream(monkeypatch)
     cap = ExploreContextCapability()
-    ctx = _ctx(
-        source_index={"hs-imported_claude_code_x": "## Claude Code\nI updated the nav."},
-        history_references=["imported_claude_code_x"],
-        _manifest="[Attached Sources]\n- id=hs-imported_claude_code_x type=history name='nav'",
-    )
+    ctx = _ctx(source_index={"at-x": "def review_target():\n    return 42"})
 
     block = await cap.pre_loop(ctx, StreamBus(), usage=None)
 
     assert isinstance(block, PromptBlock)
     assert block.name == "explore_context"
-    # Header framing + the model's third-person account are both present.
-    assert "Context Investigation" in block.content
-    assert "the other agent updated the nav." in block.content
+    assert "def review_target():\n    return 42" in block.content
 
 
 @pytest.mark.asyncio
-async def test_pre_loop_emits_no_content_events(
-    monkeypatch: pytest.MonkeyPatch, _force_single_pass: None
+async def test_non_native_keeps_code_tail_beyond_old_clip(
+    monkeypatch: pytest.MonkeyPatch, _force_non_native: None
 ) -> None:
-    """The pre-pass must never stream CONTENT — only that channel is captured
-    as the turn's user-facing answer."""
-    monkeypatch.setattr(explorer_mod, "llm_stream", _fake_stream(["briefing"]))
+    """A 9KB attachment must arrive whole: the old 8000-char per-source clip
+    cut off exactly the trailing implementation code reviewers need."""
+    _forbid_llm_stream(monkeypatch)
+    tail_marker = "async def agent_loop_tail_marker(): pass"
+    body = "x = 1\n" * 1500 + tail_marker  # ~9KB
     cap = ExploreContextCapability()
-    ctx = _ctx(source_index={"hs-x": "transcript"}, history_references=["x"])
-    bus = StreamBus()
+    ctx = _ctx(source_index={"at-x": body})
 
-    await cap.pre_loop(ctx, bus, usage=None)
+    block = await cap.pre_loop(ctx, StreamBus(), usage=None)
 
-    kinds = [e.type for e in bus._history]
-    assert StreamEventType.CONTENT not in kinds
-    assert StreamEventType.STAGE_START in kinds
-    assert StreamEventType.THINKING in kinds
+    assert isinstance(block, PromptBlock)
+    assert tail_marker in block.content
+    assert "(truncated)" not in block.content and "…（已截断）" not in block.content
 
 
 @pytest.mark.asyncio
@@ -131,27 +130,30 @@ async def test_pre_loop_inactive_returns_none() -> None:
 
 
 @pytest.mark.asyncio
-async def test_pre_loop_empty_investigation_returns_none(
-    monkeypatch: pytest.MonkeyPatch, _force_single_pass: None
+async def test_non_native_empty_source_body_returns_none(
+    monkeypatch: pytest.MonkeyPatch, _force_non_native: None
 ) -> None:
-    monkeypatch.setattr(explorer_mod, "llm_stream", _fake_stream(["   "]))
+    _forbid_llm_stream(monkeypatch)
     cap = ExploreContextCapability()
-    ctx = _ctx(source_index={"hs-x": "t"}, history_references=["x"])
+    ctx = _ctx(source_index={"hs-x": ""}, history_references=["x"])
     assert await cap.pre_loop(ctx, StreamBus(), usage=None) is None
 
 
 @pytest.mark.asyncio
-async def test_pre_loop_swallows_llm_failure(
-    monkeypatch: pytest.MonkeyPatch, _force_single_pass: None
+async def test_pre_loop_emits_no_content_events(
+    monkeypatch: pytest.MonkeyPatch, _force_non_native: None
 ) -> None:
-    def _boom(*_args: Any, **_kwargs: Any):
-        raise RuntimeError("provider down")
-
-    monkeypatch.setattr(explorer_mod, "llm_stream", _boom)
+    """The pre-pass must never stream CONTENT — only that channel is captured
+    as the turn's user-facing answer."""
+    _forbid_llm_stream(monkeypatch)
     cap = ExploreContextCapability()
-    ctx = _ctx(source_index={"hs-x": "t"}, history_references=["x"])
-    # A failed pre-pass degrades to no investigation, never raises.
-    assert await cap.pre_loop(ctx, StreamBus(), usage=None) is None
+    ctx = _ctx(source_index={"hs-x": "transcript"}, history_references=["x"])
+    bus = StreamBus()
+
+    await cap.pre_loop(ctx, bus, usage=None)
+
+    kinds = [e.type for e in bus._history]
+    assert StreamEventType.CONTENT not in kinds
 
 
 # ---------------------------------------------------------------------------

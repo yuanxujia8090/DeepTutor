@@ -29,6 +29,8 @@ from .utils import (
     clean_thinking_tags,
     collect_model_names,
     extract_response_content,
+    MASK_CLOSE,
+    MASK_OPEN,
     sanitize_url,
 )
 
@@ -604,8 +606,8 @@ async def _openai_stream(
                             content = None
                         if isinstance(content, str) and content:
                             # Handle thinking tags in streaming for different marker styles
-                            open_markers = ("<think>", "◣", "꽁")
-                            close_markers = ("</think>", "◢", "꽁")
+                            open_markers = ("<think>", "◣", "꽁", MASK_OPEN)
+                            close_markers = ("</think>", "◢", "꽁", MASK_CLOSE)
 
                             # Check for start tag (handle split tags)
                             if any(open_m in content for open_m in open_markers):

@@ -41,7 +41,12 @@ from deeptutor.core.context import UnifiedContext
 from deeptutor.core.stream_bus import StreamBus
 from deeptutor.core.trace import build_trace_metadata, merge_trace_metadata, new_call_id
 from deeptutor.runtime.registry.tool_registry import get_tool_registry
-from deeptutor.services.llm import clean_thinking_tags, get_llm_config, get_token_limit_kwargs
+from deeptutor.services.llm import (
+    clean_thinking_tags,
+    get_llm_config,
+    get_token_limit_kwargs,
+    looks_like_action_preamble,
+)
 from deeptutor.services.llm import stream as llm_stream
 from deeptutor.services.llm.capabilities import threads_session_id
 
@@ -61,10 +66,12 @@ EXPLORE_SOURCE = "chat"
 MAX_LOOP_ROUNDS = 5
 LOOP_MAX_TOKENS = 2000
 
-# Single-pass fallback budgets. The same sources remain reachable via
-# ``read_source`` in the loop path, so clipping here only bounds the fallback.
+# Verbatim grounding / single-pass fallback budgets. CHARS_PER_SOURCE must
+# cover a typical code attachment whole — the previous 8000-char cap clipped
+# ~9KB files mid-implementation, and a reviewer working from a clipped dump
+# fabricates what it cannot see. TOTAL_CHARS still bounds multi-source turns.
 MAX_SOURCES = 12
-CHARS_PER_SOURCE = 8000
+CHARS_PER_SOURCE = 24000
 TOTAL_CHARS = 48000
 BRIEFING_MAX_TOKENS = 1400
 
@@ -126,23 +133,45 @@ class ContextExplorer:
         if not source_index:
             return ""
 
+        if not can_use_native_tool_calling(binding=self.binding, model=self.model):
+            # Local / non-native models: skip the lossy summarization pass and
+            # ground the answer loop on the verbatim source text. Observed
+            # failure modes of the summary route with weak local models: the
+            # summary clipped at the source cap, mixed un-cleaned reasoning
+            # into the briefing, and the answer loop then fabricated details
+            # it had no read_source to verify. Verbatim grounding costs one
+            # fewer LLM call and loses nothing within the caps below.
+            blocks = self._render_source_blocks(source_index).strip()
+            if not blocks:
+                return ""
+            return f"{self._source_dump_header()}\n\n{blocks}"
+
         investigation = ""
-        if can_use_native_tool_calling(binding=self.binding, model=self.model):
-            try:
-                investigation = await self._run_loop(context, stream, source_index, usage)
-            except Exception:
-                logger.warning(
-                    "context exploration loop failed; falling back to single pass",
-                    exc_info=True,
-                )
-                investigation = ""
-        # Non-native providers, or a failed/empty loop, degrade to the robust
-        # dump-and-brief single pass so the answer loop is never left without
-        # grounding (it can no longer read sources itself).
+        try:
+            investigation = await self._run_loop(context, stream, source_index, usage)
+        except Exception:
+            logger.warning(
+                "context exploration loop failed; falling back to single pass",
+                exc_info=True,
+            )
+            investigation = ""
+        # A failed/empty loop degrades to the robust dump-and-brief single
+        # pass so the answer loop is never left without grounding (it can no
+        # longer read sources itself).
         if not investigation.strip():
             investigation = await self._single_pass(context, stream, source_index, usage)
 
         investigation = clean_thinking_tags(investigation, self.binding, self.model).strip()
+        if looks_like_action_preamble(investigation):
+            # Weak models sometimes answer with an action announcement ("let
+            # me read the files") instead of a usable investigation. The
+            # answer loop has no read_source of its own, so hand it the
+            # capped raw source dump instead of an empty announcement.
+            logger.warning(
+                "context exploration produced only an action announcement; "
+                "falling back to raw source blocks"
+            )
+            investigation = self._render_source_blocks(source_index).strip()
         if not investigation:
             return ""
         return f"{self._briefing_header()}\n\n{investigation}".strip()
@@ -526,6 +555,12 @@ class ContextExplorer:
 
     def _briefing_header(self) -> str:
         return self._t("briefing_header", default="[Context Investigation]")
+
+    def _source_dump_header(self) -> str:
+        return self._t(
+            "source_dump_header",
+            default="[附件来源内容]" if self.language == "zh" else "[Attached Source Content]",
+        )
 
 
 def _content_chars(message: dict[str, Any]) -> int:

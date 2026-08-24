@@ -139,12 +139,41 @@ def sanitize_url(base_url: str, model: str = "") -> str:
     return url
 
 
+# Gemma 4 thinking-block markers (inline in the content channel).
+MASK_OPEN = "<|mask_start|>"
+MASK_CLOSE = "<|mask_end|>"
+
+# The 220-char cap mirrors the regex's own length budget: opener +
+# ``.{0,160}`` verb-to-object span + ``.{0,100}`` object + punctuation.
+# A single sentence announcing one action cannot honestly exceed it.
+_ACTION_PREAMBLE_MAX_CHARS = 220
+_ACTION_PREAMBLE_RE = re.compile(
+    r"^\s*(?:好的[，,、 ]*)?(?:让我|我先|我来|接下来我(?:会|将)|我(?:会|将)|"
+    r"let me|i(?:'ll| will)|i(?:'m| am) going to)"
+    r".{0,160}(?:读取|查看|检查|审查|分析|打开|加载|"
+    r"read|inspect|review|check|analy[sz]e|open|load)"
+    r".{0,100}(?:文件|代码|附件|源码|文档|file|code|attachment|"
+    r"source|document)s?[。.!！?？\s]*$",
+    re.IGNORECASE,
+)
+
+
+def looks_like_action_preamble(content: str) -> bool:
+    """Return whether text only announces work the model has not done."""
+    normalized = str(content or "").strip()
+    return (
+        bool(normalized)
+        and len(normalized) <= _ACTION_PREAMBLE_MAX_CHARS
+        and bool(_ACTION_PREAMBLE_RE.fullmatch(normalized))
+    )
+
+
 def clean_thinking_tags(
     content: str,
     binding: str | None = None,
     model: str | None = None,
 ) -> str:
-    """Remove <think> tags from model output."""
+    """Remove <think> tags and Gemma 4 <|mask_start|> blocks from model output."""
     if not content:
         return ""
 
@@ -161,6 +190,11 @@ def clean_thinking_tags(
     )
     cleaned = re.sub(unclosed_pattern, "", cleaned)
     cleaned = re.sub(r"`?<\s*/\s*think(?:ing)?\s*>`?", "", cleaned, flags=re.IGNORECASE)
+    # Gemma 4 uses <|mask_start|>...<|mask_end|> for thinking blocks.
+    cleaned = re.sub(
+        re.escape(MASK_OPEN) + r".*?" + re.escape(MASK_CLOSE), "", cleaned, flags=re.DOTALL
+    )
+    cleaned = re.sub(re.escape(MASK_OPEN) + r".*$", "", cleaned, flags=re.DOTALL)
     return cleaned.strip()
 
 
@@ -321,6 +355,9 @@ __all__ = [
     "build_auth_headers",
     "collect_model_names",
     "clean_thinking_tags",
+    "looks_like_action_preamble",
+    "MASK_OPEN",
+    "MASK_CLOSE",
     "extract_response_content",
     "CLOUD_DOMAINS",
     "LOCAL_PORTS",

@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from deeptutor.agents.chat.agent_loop import InlineThinkFilter
+from deeptutor.agents.chat.agent_loop import InlineThinkFilter, _RepetitionGuard
 from deeptutor.agents.chat.agentic_pipeline import AgenticChatPipeline
 from deeptutor.capabilities.explore_context import explorer as explorer_mod
 from deeptutor.capabilities.mastery import MASTERY_TOOL_NAMES
@@ -357,6 +357,81 @@ async def test_empty_finish_gets_one_nudge_then_recovers(
     )
     result = _result(events)
     assert result.metadata["response"] == "Here is the real answer."
+    assert result.metadata["completed"] is True
+
+
+@pytest.mark.asyncio
+async def test_action_preamble_without_tool_call_gets_nudged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A model's promise to read an attachment is not a completed answer."""
+    registry = _Registry()
+    client = _ScriptedChatClient(
+        [
+            [
+                _llm_chunk(
+                    content=(
+                        "<think>I should inspect the attached files</think>"
+                        "让我先读取最新的两个代码文件。"
+                    )
+                )
+            ],
+            [_llm_chunk(content="代码检查结果如下。")],
+        ]
+    )
+    pipeline = AgenticChatPipeline(language="zh")
+    pipeline.registry = registry
+    monkeypatch.setattr(pipeline, "_compose_enabled_tools", lambda _context: [])
+    monkeypatch.setattr(pipeline, "_build_openai_client", lambda: client)
+
+    events = await _run(
+        pipeline,
+        UnifiedContext(session_id="s1", user_message="检查下代码"),
+    )
+
+    assert client.call_count == 2
+    assert "不要再次宣布动作" in client.calls[1]["messages"][-1]["content"]
+    assert _result(events).metadata["response"] == "代码检查结果如下。"
+
+
+def test_repetition_guard_detects_degenerate_run() -> None:
+    guard = _RepetitionGuard(limit=10)
+    assert guard.feed("hello world") is False
+    assert guard.feed("!!!!!!!!!") is False  # 9 consecutive
+    assert guard.feed("!") is True  # 10th identical char trips it
+
+
+def test_repetition_guard_resets_on_character_change() -> None:
+    guard = _RepetitionGuard(limit=5)
+    assert guard.feed("!!!!") is False
+    assert guard.feed("x!!!!") is False  # run resets at 'x'
+    assert guard.feed("!") is True
+
+
+@pytest.mark.asyncio
+async def test_degenerate_repetition_round_is_cut_and_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A local-model repetition collapse ('!!!!!' forever) must not hang the
+    turn or become the answer: cut the round, nudge, retry."""
+    registry = _Registry()
+    garbage = [_llm_chunk(content="!!!!!!") for _ in range(400)]
+    client = _ScriptedChatClient(
+        [garbage, [_llm_chunk(content="这是正常的审查结果。")]]
+    )
+    pipeline = AgenticChatPipeline(language="zh")
+    pipeline.registry = registry
+    monkeypatch.setattr(pipeline, "_compose_enabled_tools", lambda _context: [])
+    monkeypatch.setattr(pipeline, "_build_openai_client", lambda: client)
+
+    events = await _run(
+        pipeline,
+        UnifiedContext(session_id="s1", user_message="检查代码"),
+    )
+
+    assert client.call_count == 2
+    result = _result(events)
+    assert result.metadata["response"] == "这是正常的审查结果。"
     assert result.metadata["completed"] is True
 
 
@@ -1224,15 +1299,16 @@ async def test_length_finish_reason_continues_within_bounded_settlement(
 
 
 @pytest.mark.asyncio
-async def test_repeated_empty_finish_stops_after_one_nudge(
+async def test_repeated_empty_finish_stops_after_two_nudges(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An empty provider response gets one recovery chance, never a loop."""
+    """Empty provider responses get up to two recovery nudges, then stop."""
     registry = _Registry()
     client = _ScriptedChatClient(
         [
             [_llm_chunk(content="<think>first empty</think>")],
             [_llm_chunk(content="<think>still empty</think>")],
+            [_llm_chunk(content="<think>third empty</think>")],
         ]
     )
     pipeline = AgenticChatPipeline(language="en")
@@ -1243,14 +1319,14 @@ async def test_repeated_empty_finish_stops_after_one_nudge(
 
     events = await _run(pipeline, UnifiedContext(session_id="s1", user_message="Answer"))
 
-    assert client.call_count == 2
+    assert client.call_count == 3
     result = _result(events)
     assert result.metadata["response"] == (
         "I could not produce a useful response from the model output. "
         "Please try again or narrow the request."
     )
     assert result.metadata["completed"] is True
-    assert result.metadata["settlement_rounds"] == 1
+    assert result.metadata["settlement_rounds"] == 2
 
 
 def test_compose_enabled_tools_injects_rag_when_kb_selected(

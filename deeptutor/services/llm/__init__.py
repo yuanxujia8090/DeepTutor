@@ -99,6 +99,9 @@ from .utils import (
     clean_thinking_tags,
     extract_response_content,
     is_local_llm_server,
+    looks_like_action_preamble,
+    MASK_CLOSE,
+    MASK_OPEN,
     sanitize_url,
 )
 
@@ -159,6 +162,9 @@ __all__ = [
     "build_auth_headers",
     "clean_thinking_tags",
     "extract_response_content",
+    "looks_like_action_preamble",
+    "MASK_OPEN",
+    "MASK_CLOSE",
 ]
 
 

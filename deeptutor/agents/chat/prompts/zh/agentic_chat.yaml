@@ -66,6 +66,10 @@ loop:
   finish_empty_nudge: |-
     你上一轮只输出了内部推理——既没有调用工具，也没有写出面向用户的回答。
     现在继续：要么调用工具执行你计划好的步骤，要么直接写出最终回答。
+  action_preamble_nudge: |-
+    你上一轮只宣布了准备执行某个动作，但没有真正执行。
+    不要再次宣布动作。直接使用当前上下文中已经提供的附件或来源内容完成用户请求；
+    如果本轮确实有可用工具，再立即调用工具。
 
 knowledge_base_seed:
   header: |-
@@ -91,6 +95,7 @@ notices:
   image_fallback: "当前模型不支持图片输入；将去除图片后重试。"
   empty_final_response: "未能从模型输出中得到有效回答。请重试或缩小问题范围。"
   empty_finish_nudged: "模型这一轮只有内部推理，已提示其继续执行。"
+  degenerate_output: "模型输出陷入重复循环，已中断该轮并要求其重新作答。"
 
 empty:
   empty_reply: "（空回复）"

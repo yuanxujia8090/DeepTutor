@@ -41,7 +41,12 @@ from deeptutor.core.agentic.usage import message_content_chars, record_streamed_
 from deeptutor.core.context import UnifiedContext
 from deeptutor.core.stream_bus import StreamBus
 from deeptutor.core.trace import build_trace_metadata, merge_trace_metadata, new_call_id
-from deeptutor.services.llm import clean_thinking_tags
+from deeptutor.services.llm import (
+    MASK_CLOSE,
+    MASK_OPEN,
+    clean_thinking_tags,
+    looks_like_action_preamble,
+)
 from deeptutor.services.llm.capabilities import threads_session_id
 from deeptutor.services.llm.multimodal import should_degrade_to_text, strip_image_parts_inplace
 from deeptutor.services.llm.request_compat import (
@@ -65,10 +70,19 @@ LOOP_STAGE = "responding"
 MAX_SETTLEMENT_ROUNDS = 3
 _TRUNCATED_FINISH_REASONS = frozenset({"length", "max_tokens", "max_output_tokens"})
 
-_THINK_OPEN_RE = re.compile(r"<\s*think(?:ing)?\b[^>]*>", re.IGNORECASE)
-_THINK_CLOSE_RE = re.compile(r"<\s*/\s*think(?:ing)?\s*>", re.IGNORECASE)
+_THINK_OPEN_RE = re.compile(
+    rf"<\s*think(?:ing)?\b[^>]*>|{re.escape(MASK_OPEN)}", re.IGNORECASE
+)
+_THINK_CLOSE_RE = re.compile(
+    rf"<\s*/\s*think(?:ing)?\s*>|{re.escape(MASK_CLOSE)}", re.IGNORECASE
+)
 # Longest partial tag worth waiting a chunk for (e.g. "</thinking" + slack).
 _TAG_HOLDBACK_CHARS = 24
+# How many times the loop will nudge the model when it produces only internal
+# reasoning (e.g. all content inside <think> or Gemma 4 <|mask_start|>) with
+# no tool calls and no user-facing text. Two nudges give models that need
+# multiple prompts to exit thinking mode a chance to produce an answer.
+_MAX_EMPTY_FINISH_NUDGES = 2
 
 
 def _finish_was_truncated(reason: str | None) -> bool:
@@ -79,6 +93,37 @@ def _finish_was_truncated(reason: str | None) -> bool:
 def _join_answer_parts(parts: list[str], final_text: str) -> str:
     """Build the canonical answer returned by RESULT across continuations."""
     return "".join([*parts, final_text])
+
+
+# Pathological repetition guard. Local models can collapse into an endless run
+# of one character (observed: a whole turn streaming "!!!!" until the client
+# gave up), and max_tokens does not always stop it because the garbage rides
+# the reasoning channel. 300 identical consecutive characters never occur in
+# real prose or code, so cut the round there and let the nudge path retry.
+_DEGENERATE_RUN_CHARS = 300
+
+
+class _RepetitionGuard:
+    """Detect a pathological run of identical characters in streamed output."""
+
+    __slots__ = ("_limit", "_char", "_run")
+
+    def __init__(self, limit: int = _DEGENERATE_RUN_CHARS) -> None:
+        self._limit = limit
+        self._char = ""
+        self._run = 0
+
+    def feed(self, piece: str) -> bool:
+        """Consume a streamed piece; return True once output is degenerate."""
+        for ch in piece:
+            if ch == self._char:
+                self._run += 1
+            else:
+                self._char = ch
+                self._run = 1
+            if self._run >= self._limit:
+                return True
+        return False
 
 
 class InlineThinkFilter:
@@ -275,7 +320,7 @@ class AgentLoop:
         settlement_label = self.pipeline._t("labels.final_response", default="Final response")
         exploration_budget = max(1, self.pipeline.effective_max_rounds(self.context))
         settlement_started = False
-        nudged_empty_finish = False
+        empty_finish_nudges = 0
         continued_answer_parts: list[str] = []
         while True:
             settling = state.exploration_rounds >= exploration_budget
@@ -326,6 +371,7 @@ class AgentLoop:
                 state.exploration_rounds += 1
             if not result.tool_calls:
                 final_text = self._clean(result.text)
+                action_preamble = looks_like_action_preamble(final_text)
                 if _finish_was_truncated(result.finish_reason):
                     # ``length`` is an incomplete generation, not the model's
                     # decision to finish. Keep its visible prefix in protocol
@@ -359,19 +405,19 @@ class AgentLoop:
                         ),
                     )
                     continue
-                if not final_text and not nudged_empty_finish:
-                    # The round produced only internal reasoning (e.g. the
-                    # whole reply inside <think>) — the model planned but
-                    # never acted. Keep its raw text in-conversation (the
-                    # plan/script lives there) and nudge it once to act
-                    # instead of falling back to an empty answer.
-                    nudged_empty_finish = True
+                if (not final_text or action_preamble) and empty_finish_nudges < _MAX_EMPTY_FINISH_NUDGES:
+                    # The round produced only internal reasoning or announced
+                    # an action without executing it. Keep its raw text in-
+                    # conversation and nudge it to act instead of treating the
+                    # announcement as a completed answer.
+                    empty_finish_nudges += 1
                     await self.stream.progress(
                         self.pipeline._t(
                             "notices.empty_finish_nudged",
                             default=(
-                                "The round produced only internal reasoning; "
-                                "asked the model to continue."
+                                "The round produced only internal reasoning "
+                                "or an unfinished action announcement; asked "
+                                "the model to continue."
                             ),
                         ),
                         source="chat",
@@ -380,18 +426,27 @@ class AgentLoop:
                     )
                     if result.text:
                         messages.append({"role": "assistant", "content": result.text})
+                    if action_preamble:
+                        instruction_key = "loop.action_preamble_nudge"
+                        instruction_default = (
+                            "Your previous round only announced an action without "
+                            "executing it. Do not announce another action. Use the "
+                            "attachment or source content already available in "
+                            "context and answer the user's request now; if a tool "
+                            "is actually available, call it immediately."
+                        )
+                    else:
+                        instruction_key = "loop.finish_empty_nudge"
+                        instruction_default = (
+                            "Your previous round produced only internal "
+                            "reasoning — no tool call and no user-facing "
+                            "answer. Continue now: either call the tools "
+                            "to execute your plan, or write the final "
+                            "user-facing answer directly."
+                        )
                     self._append_loop_instruction(
                         messages,
-                        self.pipeline._t(
-                            "loop.finish_empty_nudge",
-                            default=(
-                                "Your previous round produced only internal "
-                                "reasoning — no tool call and no user-facing "
-                                "answer. Continue now: either call the tools "
-                                "to execute your plan, or write the final "
-                                "user-facing answer directly."
-                            ),
-                        ),
+                        self.pipeline._t(instruction_key, default=instruction_default),
                     )
                     continue
                 # Finish: the text streamed live this round IS the answer.
@@ -639,6 +694,8 @@ class AgentLoop:
         output_chars = 0
         finish_reason = ""
         think_filter = InlineThinkFilter()
+        repetition_guard = _RepetitionGuard()
+        degenerate = False
         # DeepSeek's Anthropic-compatible endpoint can interleave user-facing
         # prose and DSML tool calls in one content stream. Strip only the DSML
         # blocks incrementally; the raw chunks stay in ``text_parts`` for the
@@ -686,6 +743,9 @@ class AgentLoop:
                 )
                 if reasoning_text:
                     output_chars += len(reasoning_text)
+                    if repetition_guard.feed(reasoning_text):
+                        degenerate = True
+                        break
                     await self.stream.thinking(
                         reasoning_text, source="chat", stage=stage, metadata=chunk_meta
                     )
@@ -693,6 +753,9 @@ class AgentLoop:
                 content = getattr(delta, "content", None)
                 if content:
                     output_chars += len(content)
+                    if repetition_guard.feed(content):
+                        degenerate = True
+                        break
                     text_parts.append(content)
                     # Every round's text streams to the user; inline <think>
                     # segments remain trace-only while DSML markup and its
@@ -723,6 +786,26 @@ class AgentLoop:
             if callable(close):
                 with suppress(Exception):
                     await close()
+
+        if degenerate:
+            # Repetition collapse: discard the garbage so it can never become
+            # the persisted answer; the empty text sends this round down the
+            # nudge path and the model gets another chance.
+            text_parts = []
+            await self.stream.progress(
+                self.pipeline._t(
+                    "notices.degenerate_output",
+                    default=(
+                        "Model output collapsed into repetition; the round was "
+                        "cut and the model asked to answer again."
+                    ),
+                ),
+                source="chat",
+                stage=stage,
+                metadata=merge_trace_metadata(
+                    trace_meta, {"trace_kind": "warning", "degenerate_output": True}
+                ),
+            )
 
         dsml_tail = dsml_filter.flush()
         if dsml_tail:
